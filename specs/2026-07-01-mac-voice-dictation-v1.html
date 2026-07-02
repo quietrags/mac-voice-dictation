@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Mac Voice Dictation — Pipeline Spec</title>
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; max-width: 860px; margin: 40px auto; padding: 0 20px; color: #1a1a1a; line-height: 1.5; }
+  h1 { border-bottom: 2px solid #1a1a1a; padding-bottom: 8px; }
+  h2 { margin-top: 40px; border-bottom: 1px solid #ccc; padding-bottom: 4px; }
+  .step { border: 1px solid #ddd; border-radius: 6px; padding: 16px 20px; margin: 16px 0; background: #fafafa; }
+  .step h3 { margin-top: 0; }
+  .tag { display: inline-block; font-size: 0.8em; font-weight: 600; padding: 2px 8px; border-radius: 4px; background: #e8e8e8; }
+  code { background: #eee; padding: 1px 5px; border-radius: 3px; }
+  a { color: #0645ad; }
+  .rejected { color: #555; font-size: 0.95em; }
+  .flag { background: #fff8e1; border-left: 3px solid #f0b400; padding: 10px 14px; margin: 16px 0; }
+</style>
+</head>
+<body>
+
+<h1>Mac Voice Dictation — Pipeline Spec</h1>
+
+<section id="overview">
+  <h2>Overview</h2>
+  <p>A push-to-talk dictation tool for Mac. The user holds a hotkey to record; on release, the app transcribes the recording and delivers the text. Single English speaker. Target: under 5% word error rate, with a turnaround of roughly a couple of seconds for a typical dictation-length clip (a sentence to a paragraph) — this is a fast batch pass after release, not live streaming captions. Runs on Apple Silicon (M4 Pro, 48GB RAM). Both on-device and cloud approaches were considered; on-device was recommended as primary, with cloud kept available as an optional fallback.</p>
+</section>
+
+<section id="diagram">
+  <h2>Pipeline</h2>
+  <pre class="mermaid">
+  flowchart LR
+    A[Hotkey Listener] --> B[Audio Capture<br/>+ 16kHz mono conversion]
+    B --> C[Speech-to-Text<br/>WhisperKit, on-device]
+    C --> D[Cleanup Pass<br/>rule-based]
+    D --> E[Delivery<br/>clipboard + typed insertion]
+  </pre>
+</section>
+
+<section id="steps">
+  <h2>Steps</h2>
+
+  <div class="step">
+    <h3>Step 1 — Hotkey Listener</h3>
+    <p><strong>What it does:</strong> Detects the hotkey going down (start recording) and up (stop, trigger transcription), system-wide, without needing the app to be frontmost.</p>
+    <p><strong>Chosen approach:</strong> <span class="tag">library</span> <a href="https://github.com/sindresorhus/KeyboardShortcuts">KeyboardShortcuts</a> (Swift package, sindresorhus) — 2,652 stars, last push 2026-06-17.</p>
+    <p><strong>Why:</strong> Carbon-based, sandbox-safe, no Accessibility permission required, and ships with a settings UI for a user-configurable shortcut — which this app needs anyway.</p>
+    <p><strong>Considered and rejected:</strong>
+      <span class="rejected">Native <code>NSEvent.addGlobalMonitorForEvents</code> — works, but requires Accessibility permission that's awkward or unavailable in a sandboxed app.</span><br>
+      <span class="rejected"><a href="https://github.com/soffes/HotKey">HotKey</a> (soffes, 1,076 stars, last push 2024-12-29) — viable, but slower-moving and lacks the built-in settings UI.</span>
+    </p>
+  </div>
+
+  <div class="step">
+    <h3>Step 2 — Audio Capture (includes format conversion)</h3>
+    <p><strong>What it does:</strong> Records microphone audio while the hotkey is held, converting inline to 16kHz mono for the transcription step. Research found this is one step, not two — the format conversion happens inside the same capture callback, so no separate "audio formatting" stage exists in this pipeline.</p>
+    <p><strong>Chosen approach:</strong> <span class="tag">native / plain code</span> <a href="https://developer.apple.com/documentation/avfaudio/avaudioengine">AVAudioEngine</a>.inputNode + installTap, with AVAudioConverter run synchronously inside the tap callback.</p>
+    <p><strong>Why:</strong> Zero external dependency, native Apple framework. Note: the input node always delivers audio at the hardware's native rate (typically 44.1/48kHz) — 16kHz mono is not natively capturable, hence the inline conversion. Avoid inserting an AVAudioMixerNode on this path — it introduces audible artifacts.</p>
+    <p><strong>Considered and rejected:</strong>
+      <span class="rejected"><a href="https://github.com/AudioKit/AudioKit">AudioKit</a> (11,385 stars, last push 2026-05-30) — actively maintained, but doesn't avoid the same conversion requirement and adds a much larger dependency surface for no real benefit here.</span><br>
+      <span class="rejected">ffmpeg avfoundation input — impractical for low-latency in-memory hotkey-driven capture; better suited to file/stream capture.</span>
+    </p>
+  </div>
+
+  <div class="step">
+    <h3>Step 3 — Speech-to-Text</h3>
+    <p><strong>What it does:</strong> Transcribes the captured clip to text. This is the core step of the whole pipeline.</p>
+    <p><strong>Chosen approach:</strong> <span class="tag">classical ML model, on-device</span> <a href="https://github.com/argmaxinc/argmax-oss-swift">WhisperKit</a> (Argmax), large-v3-turbo model — 6,242 stars, last push 2026-06-30.</p>
+    <p><strong>Why:</strong> Native Swift/SPM package, Metal-accelerated on Apple Silicon, roughly 1.2 seconds per clip on an M4 Pro, fully offline (no network dependency, no per-minute cost, private). Comfortably under 5% WER on clean short dictation audio — a commonly-cited 13% WER figure for Whisper-family models comes from a punishing long-form YouTube benchmark, not representative of this use case.</p>
+    <p><strong>Optional fallback (not primary):</strong> OpenAI's gpt-4o-transcribe API — 4.0% WER per Artificial Analysis' live leaderboard, simple REST call. Worth having as a fallback path for unusually noisy audio or strong accents, at the cost of a network round-trip and sending audio off-device.</p>
+    <p><strong>Considered and rejected:</strong>
+      <span class="rejected">Apple's native SpeechAnalyzer/DictationTranscriber (macOS 26+, on-device, zero dependency, reportedly faster than Whisper large-v3-turbo per Apple/Argmax's own comparison) — a strong alternative, flagged as a close second rather than ruled out (see flag below).</span><br>
+      <span class="rejected">Deepgram Nova-3 (5.2% WER, 465x realtime, cloud) — very fast, but doesn't clear the sub-5% WER bar as comfortably as the chosen options.</span><br>
+      <span class="rejected">AssemblyAI Universal-2 (~14.5% WER on hard sets) — not competitive.</span><br>
+      <span class="rejected">Claude API — confirmed NOT viable. Verified directly against Anthropic's current API docs: the Messages API supports only text and image content blocks; no audio input type exists.</span>
+    </p>
+    <div class="flag"><strong>Worth testing early:</strong> Apple's SpeechAnalyzer/DictationTranscriber was a close second and is reportedly faster than WhisperKit. It currently lacks a custom-vocabulary feature that could hurt accuracy on jargon/names, but a quick side-by-side test against WhisperKit early in the build is worth doing — it would remove the WhisperKit dependency entirely if it holds up on real dictation audio.</div>
+  </div>
+
+  <div class="step">
+    <h3>Step 4 — Cleanup Pass</h3>
+    <p><strong>What it does:</strong> Light post-processing of the raw transcript.</p>
+    <p><strong>Chosen approach:</strong> <span class="tag">plain code</span> Rule-based cleanup only — regex/word-list filler-word stripping ("um," "uh," "like," false starts). No LLM call.</p>
+    <p><strong>Why:</strong> Research confirmed both WhisperKit and Apple's on-device model already output well-punctuated, capitalized text by default. An LLM cleanup pass was tested conceptually and would add roughly 0.5–1.5 seconds of latency for a small/cheap model call — solving a problem that's already solved, while eating into the couple-second turnaround budget for no accuracy gain.</p>
+    <p><strong>Considered and rejected:</strong> <span class="rejected">LLM-based cleanup pass (e.g. a small Claude or GPT model call) — explicitly rejected for the latency-vs-benefit reason above.</span></p>
+  </div>
+
+  <div class="step">
+    <h3>Step 5 — Delivery</h3>
+    <p><strong>What it does:</strong> Gets the final text to the user.</p>
+    <p><strong>Chosen approach:</strong> <span class="tag">native / plain code</span> Both, offered together — <a href="https://developer.apple.com/documentation/appkit/nspasteboard">NSPasteboard</a> (clipboard, no permission required, always works) as the default/fallback, plus <a href="https://developer.apple.com/documentation/coregraphics/cgevent">CGEvent</a>/CGEventCreateKeyboardEvent + CGEventPost (simulated keystroke insertion into the focused app) as an opt-in path gated on Accessibility permission (check via <code>AXIsProcessTrusted()</code>) — falls back to clipboard automatically if that permission isn't granted.</p>
+    <p><strong>Considered and rejected:</strong> <span class="rejected">Third-party keystroke-injection wrapper libraries (socsieng/sendkeys-macos — 25 stars, archived, last push 2021; dukecat0/keypress — 7 stars, last push 2022) — both effectively dead. Real dictation apps use raw CGEvent directly instead.</span></p>
+  </div>
+
+</section>
+
+<section id="dataflow">
+  <h2>Data Flow</h2>
+  <p>Hotkey down → AVAudioEngine starts tapping mic input, buffering raw audio in memory, converting each buffer to 16kHz mono via AVAudioConverter as it arrives → hotkey up stops the tap and finalizes the buffered 16kHz mono audio → WhisperKit transcribes the full buffered clip in one batch pass (not streaming) → raw transcript text goes through rule-based filler-word cleanup → cleaned text is copied to the clipboard and, if Accessibility permission is granted, typed into whatever app currently has focus.</p>
+  <p><strong>Estimated end-to-end latency (stated, not yet measured):</strong> roughly 1.5–2.5 seconds from hotkey release to text delivered, for a typical dictation-length clip — dominated by WhisperKit's ~1.2s transcription time on an M4 Pro, plus negligible time for the conversion, cleanup, and delivery steps. Validate against real usage once built.</p>
+</section>
+
+<section id="routing">
+  <h2>Routing Flags</h2>
+  <p>None. All 5 steps were checked for whether they might need an open-ended agent rather than a bounded implementation, and none qualified — every step is a fixed, boundable piece (a listener, a capture+convert routine, a model call, a rule-based text pass, an output call). This whole use case is a <strong>workflow</strong>, not an agent. Nothing was routed to <code>agent-framer</code>, <code>agent-designer</code>, or <code>agent-factory</code>.</p>
+</section>
+
+<section id="landscape-notes">
+  <h2>Landscape Notes Updated</h2>
+  <p>Added three new categories to <code>~/Development/ClaudeProjects/skill-creation/pipeline-landscape-notes.md</code>: macOS Global Hotkey, Audio Capture (macOS), Speech-to-Text (Mac, on-device), and macOS Text Delivery — each recording today's picks, sources, and check date so future <code>pipeline-architect</code> runs on similar categories start warm instead of researching from zero.</p>
+</section>
+
+</body>
+</html>

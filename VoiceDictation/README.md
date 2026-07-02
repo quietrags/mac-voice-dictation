@@ -2,7 +2,29 @@
 
 Push-to-talk dictation for Mac. Hold the hotkey (default **⌥ Option + `** ), speak, release — the
 text is copied to the clipboard and, if Accessibility access is granted, typed into whatever app
-has focus. Fully on-device (WhisperKit, large-v3-turbo). Built per [the pipeline spec](../specs/2026-07-01-mac-voice-dictation-v1.html).
+has focus. A short sound plays when recording starts and another when the text has been delivered,
+so you can tell it's working without looking at the screen. Fully on-device (WhisperKit,
+large-v3-turbo). Built per [the pipeline spec](../specs/2026-07-01-mac-voice-dictation-v1.html).
+Repo: [github.com/quietrags/mac-voice-dictation](https://github.com/quietrags/mac-voice-dictation).
+
+## Architecture, in short
+
+Only one AI model is involved — everything else is plain code:
+
+1. **Hotkey down** → `AudioCapture` starts recording via `AVAudioEngine`, converting to 16kHz mono
+   inline (plain audio processing, no AI).
+2. **Hotkey up** → the buffered clip goes to `Transcriber`, which runs it through **WhisperKit**
+   (Whisper large-v3-turbo) **entirely on-device**, on the Mac's Neural Engine. No network call, no
+   cloud API, no per-minute cost — chosen specifically for privacy, offline use, and zero latency
+   from a round trip.
+3. **Raw transcript** → `Cleanup` strips filler words ("um", "uh", "like") with plain regex — not a
+   second AI call. Whisper already outputs clean, punctuated text, so an LLM cleanup pass would only
+   add latency for no accuracy gain (see the spec's Step 4 rationale).
+4. **Cleaned text** → `Delivery` copies it to the clipboard, and types it into the focused app too
+   if Accessibility access has been granted.
+
+No cloud AI API is used anywhere in the running app. The spec noted an optional cloud fallback
+(OpenAI's transcription API, for unusually noisy audio) but that path was never built.
 
 ## Build
 
@@ -67,14 +89,18 @@ environment. Run through this after installing:
       clipboard).
 - [ ] Change the hotkey in Settings → confirm the new combo works and the old one no longer does.
 - [ ] Say something with a filler word ("um", "uh", "like") → confirm it's stripped from the output.
+- [ ] Listen for the sound cues: a short "Tink" when the hotkey is pressed (recording starts), a
+      "Pop" once the text has been delivered. Errors play "Basso" instead.
 
 ## Known gaps for a future pass
 
 - First hotkey press after launch is slower than subsequent ones — the WhisperKit model downloads
   (~1.5GB) and loads on first use if not cached; `Transcriber.preload()` kicks this off at launch
   to hide most of it, but a cold start with no model cached will still take a while.
-- No visual/audio feedback while recording beyond the menu bar icon — worth a system sound or HUD
-  if held-and-forgot becomes an issue in practice.
+- No launch-at-login — the app doesn't start itself automatically after a reboot; see the "Launch
+  at login" note under Build for the two ways to add this when wanted.
+- Sound cues are the only proactive feedback (see Smoke test). A HUD/waveform overlay while
+  recording would be a nicer future upgrade but wasn't built.
 
 ## Troubleshooting
 
